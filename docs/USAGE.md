@@ -30,6 +30,7 @@ For AI agents there is a short rule set in [AGENTS.md](../AGENTS.md). Installati
 | `appctl options <app> [options]` | The *Add Container* form as data: every setting **already adapted to this server** (appdata path, network, …) plus problems (missing values, port conflicts, name conflicts) and `ready: true/false`. | no ¹ |
 | `appctl install <app> [options] --dry-run` | Shows the resulting `my-*.xml` and the `docker run` command. | no ¹ |
 | `appctl install <app> [options] --yes` | Really installs: pull image, write template, start container, optional autostart. | **yes** |
+| `appctl options\|install <repository> --dockerhub [options] …` | The same for a Docker Hub image without CA template, see [Docker Hub images](#docker-hub-images). | like above |
 | `appctl options --edit <container> [options]` | The *Edit* form of an existing container as data, plus `changes` (what the options would change). | no |
 | `appctl edit <container> [options] --dry-run` | Shows the changes, the new `my-*.xml` and the `docker run` command. | no |
 | `appctl edit <container> [options] --yes` | *Edit → Apply*: write the template, recreate the container (pull image if missing, stop, remove, run). | **yes** |
@@ -110,10 +111,38 @@ For images that have no CA template, the Apps page offers *Search Docker Hub*. `
 with CA's own function:
 
 ```
-appctl search wishlist --dockerhub        # Docker Hub results: repository, stars, official
+appctl search example --dockerhub         # Docker Hub results: repository, stars, official
 ```
 
 Docker Hub results have no ID you can use: address them by their exact `repository`.
+`options` and `install` take it with `--dockerhub`, the rest works as for CA apps:
+
+```
+appctl options example/app --dockerhub --name example-app \
+  --add Port:8080=8080 --add Path:/data=/mnt/user/appdata/example-app \
+  --container 'WebUI=http://[IP]:[PORT:8080]/'
+appctl install example/app --dockerhub <same options> --dry-run
+appctl install example/app --dockerhub <same options> --yes
+```
+
+- What happens is CA's *Install* on a Docker Hub result with *No* to "Determine configuration?":
+  CA's `convert_docker` writes a **bare template** – repository, Docker Hub link as *Registry* and
+  *Support*, description, network `bridge`. **No ports, paths or variables** are predefined, so
+  `options` is `ready: true` right away; that does not mean the container is configured. Take the
+  ports, paths and variables from the image's documentation and add them with `--add`.
+- CA's other choice, "Yes" (a test install that pulls the image and creates a temporary container to
+  read its ports, paths and variables), is not offered.
+- The repository may carry a tag (`traefik/whoami:v1.10`): the image is looked up without it and the
+  *Repository* field is set to the full value, as if you had edited it in the form. Another registry
+  (e.g. the project's `ghcr.io/…` image) is set with `--container Repository=…`.
+  `library/nginx` and `nginx` are the same.
+- The image must be on CA's first Docker Hub result page for its repository name; otherwise you get
+  `NOT_FOUND` with the closest results as `candidates`.
+- The template has no icon and no WebUI link; set them with `--container Icon=<url>` and
+  `--container 'WebUI=http://[IP]:[PORT:<port>]/'`. It has no *TemplateURL*, so CA never updates the
+  template; the image update check on the Docker page works as for any container.
+- `data.app` of `options`/`install` is the Docker Hub summary plus `"source": "dockerhub"`.
+- After the install the container is edited with `edit` like any other.
 
 ## Options for `options`, `install` and `edit`
 

@@ -1041,6 +1041,7 @@ function prepare(array $o): array {
   if ($o['edit']) return prepareEdit($o);
   if (count($o['args']) !== 1) throw new AppctlError('USAGE', "{$o['cmd']} needs exactly one app", EXIT_USAGE);
   checkEnvironment();
+  if ($o['dockerhub']) return prepareDockerHub($o);
   $t = resolveApp(loadFeed(), $o['args'][0]);
   if (!empty($t['Deprecated'])) warn("App '{$t['Name']}' is marked as deprecated in CA");
   if (isset($t['Compatible']) && empty($t['Compatible'])) warn("App '{$t['Name']}' is marked as incompatible with this Unraid version");
@@ -1054,6 +1055,60 @@ function prepare(array $o): array {
   return ['template' => $t, 'app' => summary($t), 'name' => $name, 'xml' => $xml, 'post' => $post, 'meta' => $meta, 'missing' => $missing,
           'name_conflicts' => nameConflicts($name),
           'port_conflicts' => portConflicts($post, $name)];   // not in WebUI: a human sees conflicts, an agent doesn't
+}
+
+/**
+ * `options`/`install --dockerhub`: CA's "Search Docker Hub" -> Install -> "No" (don't determine the
+ * configuration). Search and convert run in this one call: convert_docker addresses the entry by its
+ * position in the last search result.
+ */
+function prepareDockerHub(array $o): array {
+  [$entry, $repoOverride] = resolveDockerHub($o['args'][0]);
+  loadDockerMan();
+  $xmlPath = runConvertDocker($entry);                        // 1. ORIGINAL CA convert_docker()
+  $tplName = (string)(@simplexml_load_file($xmlPath)->Name ?? '');   // CA appends "-1" if that template name exists
+  $name = checkName($o['name'] ?? ($tplName !== '' ? $tplName : $entry['Name']));
+  $xml = loadTemplateLikeDockerMan($xmlPath, $name);          // 2. dockerMan form load (xmlTemplate=default:<file>)
+  if ($repoOverride !== null) array_unshift($o['container'], ['Repository', $repoOverride]);   // like editing the field; a later --container Repository wins
+  applyUserInput($xml, $o);
+  [$post, $missing, $meta] = formPost($xml);
+  return ['template' => $entry, 'app' => dockerHubSummary($entry) + ['source' => 'dockerhub'], 'name' => $name, 'xml' => $xml,
+          'post' => $post, 'meta' => $meta, 'missing' => $missing,
+          'name_conflicts' => nameConflicts($name), 'port_conflicts' => portConflicts($post, $name)];
+}
+
+/**
+ * Exact Docker Hub repository -> CA search entry. Never guesses: no exact match on CA's result page -> NOT_FOUND
+ * with the results as candidates. Returns [entry, repository with tag or null].
+ */
+function resolveDockerHub(string $arg): array {
+  $repo = preg_replace('/:[^\/:]+$/', '', trim($arg));        // drop the tag
+  $key = mb_strtolower($repo);
+  foreach (['registry.hub.docker.com/', 'docker.io/', 'library/'] as $prefix) {   // like CA helpers.php line 673, plus docker.io/
+    if (str_starts_with($key, $prefix)) $key = substr($key, strlen($prefix));
+  }
+  if ($key === '' || str_contains($key, ' ')) throw new AppctlError('USAGE', "'$arg' is not a Docker Hub repository", EXIT_USAGE);
+  $results = dockerHubSearch($key);
+  foreach ($results as $r) {
+    if (mb_strtolower($r['Repository'] ?? '') === $key) return [$r, $repo !== trim($arg) ? trim($arg) : null];
+  }
+  throw new AppctlError('NOT_FOUND', "No Docker Hub repository '$key' (try: appctl search $key --dockerhub)", EXIT_NOT_FOUND,
+    ['candidates' => array_map('dockerHubSummary', array_slice($results, 0, 5))]);
+}
+
+/** Step 1 for Docker Hub images: ORIGINAL CA convert_docker() (exec.php line 2428) in a sub-process. Returns the template path. */
+function runConvertDocker(array $entry): string {
+  $out = webuiAction('plugins/community.applications/include/exec.php', ['action' => 'convert_docker', 'ID' => (string)$entry['ID']]);
+  $res = null;
+  for ($p = strpos($out, '{'); $p !== false; $p = strpos($out, '{', $p + 1)) {
+    $res = json_decode(substr($out, $p), true);
+    if (is_array($res)) break;
+  }
+  $path = trim((string)($res['xml'] ?? ''));
+  if ($path === '' || !is_file($path)) {
+    throw new AppctlError('CREATEXML_FAILED', 'CA convert_docker failed: '.trim(substr($out, 0, 500)), EXIT_INSTALL_FAIL);
+  }
+  return $path;
 }
 
 /** Container name as the form's contName input accepts it. */
@@ -1473,6 +1528,7 @@ function mcpTools(): array {
     ? ['replace' => $bool('Same value you will pass to install/edit; with true a name conflict is not reported as a problem.')]
     : ['replace' => $bool('Allow replacing an existing container/template with the same name'.($tool === 'edit' ? ' (only relevant when renaming)' : '').
                           '. Only on the user\'s explicit request: it stops and removes that container.')]);
+  $dockerhub = $bool('true: "app" is an exact Docker Hub repository (from search with dockerhub=true, optionally with :tag) instead of a CA app. The template is bare: no ports, paths or variables are predefined – ask the user and add them with "add".');
   $ro = ['readOnlyHint' => true, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true];
   $rw = ['readOnlyHint' => false, 'destructiveHint' => true, 'idempotentHint' => false, 'openWorldHint' => true];
   return [
@@ -1488,12 +1544,12 @@ function mcpTools(): array {
     ['name' => 'options', 'title' => 'Show settings',
      'description' => 'The Add Container form (with "app") or the Edit form of an existing container (with "container") as data: every setting adapted to this server, problems (missing values, port conflicts with suggestions, name conflicts) and ready=true/false; for containers also the pending "changes". Repeat with the user\'s answers until ready is true. Changes nothing.',
      'inputSchema' => $obj(['app' => $str('Exact app name, exact repository, or an app ID (install).'),
-                            'container' => $str('Name of an existing container (edit).')] + $form('options')),
+                            'container' => $str('Name of an existing container (edit).')] + $form('options') + ['dockerhub' => $dockerhub]),
      'annotations' => $ro],
     ['name' => 'install', 'title' => 'Install an app',
      'description' => 'Install a CA app like Install -> Apply in the WebUI. dry_run=true (default) only shows the resulting template and docker command. dry_run=false pulls the image, writes the template and starts the container – only after the user explicitly confirmed the dry run.',
      'inputSchema' => $obj(['app' => $str('Exact app name, exact repository, or an app ID from search.')] + $form('install') +
-                           ['dry_run' => $bool('true (default): preview only. false: really install.')], ['app']),
+                           ['dockerhub' => $dockerhub, 'dry_run' => $bool('true (default): preview only. false: really install.')], ['app']),
      'annotations' => $rw],
     ['name' => 'edit', 'title' => 'Edit a container',
      'description' => 'Change an existing container like Edit -> Apply on the Docker page. dry_run=true (default) shows the changes, the new template and command. dry_run=false writes the template and recreates the container (short downtime) – only after the user explicitly confirmed the dry run. Renaming (name) removes the old container and template; autostart is not carried over unless autostart=true.',
@@ -1570,6 +1626,7 @@ function mcpToOptions(string $tool, array $a): array {
   if (isset($a['autostart_wait'])) $o['autostartWait'] = (string)(int)$a['autostart_wait'];
   $o['replace'] = $bool('replace', false);
   $o['templateOnly'] = $bool('template_only', false);
+  $o['dockerhub'] = $bool('dockerhub', false);
   if ($tool !== 'options') {
     $dry = $bool('dry_run', true);
     $o['dry'] = $dry; $o['yes'] = !$dry;
@@ -1753,6 +1810,9 @@ function printHuman(string $cmd, array $d): void {
 
 /** Run one command with parsed options; returns its data or throws AppctlError. */
 function runCommand(string $cmd, array $o): array {
+  if ($o['dockerhub'] && (!in_array($cmd, ['search', 'options', 'install'], true) || $o['edit'])) {
+    throw new AppctlError('USAGE', '--dockerhub works with search, options and install (edit works on the installed container as usual)', EXIT_USAGE);
+  }
   switch ($cmd) {
     case 'search':  checkEnvironment(); return cmdSearch($o);
     case 'info':    checkEnvironment(); return cmdInfo($o);
