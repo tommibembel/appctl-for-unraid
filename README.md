@@ -40,6 +40,8 @@ like a click in the WebUI. Details: [DEVELOPMENT.md](docs/DEVELOPMENT.md).
 - `search`, `info`, `options`, `install --dry-run`, `install --yes`, `update-feed`
 - **`edit`**: change an existing container like *Edit → Apply* on the Docker page (labels, ports,
   paths, rename, …), with a list of changes before anything happens and `--template-only`
+- **Docker Hub images** without a CA template (`--dockerhub`), like *Search Docker Hub* on the
+  Apps page
 - Works right after a reboot: the Community Applications app feed is downloaded automatically
   (no need to open the *Apps* tab)
 - **`options`** returns the whole form as data – every setting already adapted to the server, with
@@ -89,6 +91,8 @@ Requires Unraid 7.x with the Community Applications plugin. See [INSTALL.md](doc
   Community Applications), not for containers created with `docker run` or compose.
 - No Tailscale integration yet ([issue #1](https://github.com/tommibembel/appctl-for-unraid/issues/1)).
 - Docker containers only (no plugins from CA).
+- Docker Hub images (`--dockerhub`) get CA's bare template: ports, paths and variables have to be
+  added by hand; CA's "test install" to detect them is not offered.
 - Run as root on the server (like the WebUI).
 
 ## Credits

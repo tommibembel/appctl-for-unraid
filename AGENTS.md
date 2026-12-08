@@ -87,6 +87,22 @@ Changing an existing container (same loop, other commands):
 4. apply       appctl edit <container> <same arguments> --yes --json
 ```
 
+Docker Hub image (no CA template) – only when the app is not in CA or the user asks for it:
+
+```
+1. search      appctl search <term> --dockerhub --json
+               -> the user picks; use its exact "repository" (no IDs)
+2. options     appctl options <repository> --dockerhub --name <name> … --json
+               -> the template is BARE: no ports, paths or variables, so data.ready is true at once.
+                  ready does not mean configured. Ask the user which ports, paths (host paths for
+                  their data) and variables the container needs – you may propose them from the
+                  image's documentation (url in data.app / the warning), the user decides – and add
+                  them with --add. Also propose --container 'WebUI=http://[IP]:[PORT:<port>]/' and,
+                  if the project has a logo, --container Icon=<url>. Another registry (e.g. the
+                  project's ghcr.io image) goes into --container Repository=….
+3.-5.          as above, with --dockerhub on every call
+```
+
 `data.unchanged == true` means there is nothing to apply. Use `--template-only` only when the user
 wants the running container left alone. A rename (`--name`) does not keep autostart unless you pass
 `--autostart` (the tool warns).
@@ -107,7 +123,7 @@ What to ask in step 2 – keep it short:
 | `error.code` | Action |
 |---|---|
 | `AMBIGUOUS` | Show `error.candidates`, let the user choose, use its exact repository (ID only if that is ambiguous too). |
-| `NOT_FOUND` | Run `search` with a broader term (`edit`: check the container name). |
+| `NOT_FOUND` | Run `search` with a broader term (`edit`: check the container name; `--dockerhub`: pick from `error.candidates` with the user). |
 | `NO_TEMPLATE` | The container was not created via the Docker page / CA; it cannot be edited with the tool – tell the user. |
 | `INVALID_COMMAND` | `ExtraParams`/`PostArgs` break the shell command. Move labels/variables into fields (`--add Label:…`), fix the rest with `--container ExtraParams=…`. |
 | `NAME_CONFLICT` | Propose another `--name`, or ask about `--replace` (rule 5). |
@@ -118,7 +134,7 @@ What to ask in step 2 – keep it short:
 | `CONFIRMATION_REQUIRED` | You forgot `--dry-run`/`--yes`. |
 | `UNSUPPORTED` | Template needs a feature the tool lacks (e.g. Tailscale) – tell the user. |
 | `PULL_FAILED`, `RUN_FAILED`, `WRITE_FAILED`, `AUTOSTART_FAILED` | Report `message` (and `output`/`hint`) to the user; do not retry blindly. After `RUN_FAILED` the template is saved; a retry needs `--replace`. |
-| exit 7 codes | Report to the user (rule 7). |
+| exit 7 codes | Report to the user (rule 7). `DOCKERHUB_FAILED`: Docker Hub search failed (no internet / Docker Hub down). |
 
 ## Gotchas
 

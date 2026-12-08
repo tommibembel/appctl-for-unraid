@@ -45,6 +45,20 @@ cache. The browser then opens dockerMan with `?xmlTemplate=default:<path>`.
 many globals), so `appctl` runs it in a separate process via `webui-action.php` with exactly
 that POST → `runCreateXML()`.
 
+**Docker Hub images (`--dockerhub`) instead:** `Apps.page` `dockerConvert()` (line 3071) asks
+"Determine configuration?". On *No* it POSTs `{action: 'convert_docker', ID}` → **original**
+`exec.php` `convert_docker()` (line 2428): reads entry `ID` (a position) from the last
+`search_dockerhub` result, builds a bare template with `makeXML()` (Name – plus `-1` if a user
+template with that name exists –, Repository, Registry/Support = Docker Hub URL, Overview, bridge, no
+Config) and writes it to `tempFiles/dockerConvert.xml`; the browser opens
+`?xmlTemplate=default:<that file>`. `prepareDockerHub()` runs `dockerHubSearch()` and
+`runConvertDocker()` in the same call (the ID is only valid until the next search), then continues
+with step 2 like a CA app. *Yes* (`scripts/dockerConvert.php`: test install with pull, temporary
+container, file under `/boot`, `docker rmi`) is not replicated.
+`resolveDockerHub()` deviation (input handling, not WebUI behaviour): a `:tag` in the argument is
+dropped for the lookup and put into the Repository field (`--container Repository=…` before the
+user's own); `library/`, `registry.hub.docker.com/`, `docker.io/` are stripped for the lookup.
+
 ### 2. dockerMan "Add Container" page load — PHP ORIGINAL, PHP block + JavaScript REPLICATED
 
 `dynamix.docker.manager/include/CreateDocker.php`:
@@ -135,6 +149,12 @@ install produces the same template on both versions.
   `debug()` (`helpers.php` line 888) recurses until PHP runs out of memory, so every CA call failed
   after a reboot until the Apps tab had been opened. Created before any CA call.
 
+- Docker Hub search (`search --dockerhub`, `dockerHubSearch()`): `Apps.page` `dockerSearch()` (line 3055)
+  POSTs `{action: 'search_dockerhub', filter, page}` → **original** `exec.php` `search_dockerhub()`
+  (line 2463) via `webui-action.php`. It queries `registry.hub.docker.com/v1/search` and stores page 1
+  in `tempFiles/dockerSearch.json` (serialized, like the feed); the result IDs are positions in that file.
+  The file is deleted before each search so an old result is never read; no file and no
+  "No Matching Applications" answer → `DOCKERHUB_FAILED`.
 - Autostart: the Docker page toggle POSTs `{action: 'autostart', container, wait, auto}` to
   `dynamix.docker.manager/include/UpdateConfig.php` → **original**, via `webui-action.php`
   (`setAutostart()`).
