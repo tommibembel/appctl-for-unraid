@@ -26,6 +26,7 @@ const APPCTL_VERSION = '0.1.0-dev';
 const APPCTL_DOCROOT    = '/usr/local/emhttp';
 const APPCTL_FEED_CACHE = '/tmp/community.applications/tempFiles/templates_new.json';
 const APPCTL_CA_DOCKERSEARCH = '/tmp/community.applications/tempFiles/dockerSearch.json';   // $caPaths['dockerSearchResults']
+const APPCTL_CA_DOCKERCONVERT = '/tmp/community.applications/tempFiles/dockerConvert.xml';  // $caPaths['dockerSearchInstall']
 const APPCTL_CA_EXEC    = APPCTL_DOCROOT.'/plugins/community.applications/include/exec.php';
 const APPCTL_CA_PLG     = '/var/log/plugins/community.applications.plg';
 
@@ -1101,6 +1102,7 @@ function resolveDockerHub(string $arg): array {
 
 /** Step 1 for Docker Hub images: ORIGINAL CA convert_docker() (exec.php line 2428) in a sub-process. Returns the template path. */
 function runConvertDocker(array $entry): string {
+  @unlink(APPCTL_CA_DOCKERCONVERT);   // never use the template of an earlier conversion
   $out = webuiAction('plugins/community.applications/include/exec.php', ['action' => 'convert_docker', 'ID' => (string)$entry['ID']]);
   $res = null;
   for ($p = strpos($out, '{'); $p !== false; $p = strpos($out, '{', $p + 1)) {
@@ -1110,6 +1112,10 @@ function runConvertDocker(array $entry): string {
   $path = trim((string)($res['xml'] ?? ''));
   if ($path === '' || !is_file($path)) {
     throw new AppctlError('CREATEXML_FAILED', 'CA convert_docker failed: '.trim(substr($out, 0, 500)), EXIT_INSTALL_FAIL);
+  }
+  $repo = (string)(@simplexml_load_file($path)->Repository ?? '');
+  if (strcasecmp($repo, (string)($entry['Repository'] ?? '')) !== 0) {   // e.g. a parallel Docker Hub search in the WebUI
+    throw new AppctlError('CREATEXML_FAILED', "CA convert_docker returned a template for '$repo' instead of '{$entry['Repository']}' – try again", EXIT_INSTALL_FAIL);
   }
   return $path;
 }
