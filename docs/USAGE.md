@@ -25,6 +25,7 @@ For AI agents there is a short rule set in [AGENTS.md](../AGENTS.md). Installati
 | Command | What it does | Changes the server? |
 |---|---|---|
 | `appctl search <term> [--limit N]` | Search the CA feed (name, author, repository, description). Plugins, language packs and blacklisted apps are excluded. | no |
+| `appctl search <term> --dockerhub [--limit N]` | Search Docker Hub instead, with CA's own function (*Search Docker Hub* on the Apps page). First result page only (max 25). See [Docker Hub images](#docker-hub-images). | CA's cache in RAM |
 | `appctl info <app>` | Raw template from the CA feed (fields with defaults, as published). | no |
 | `appctl options <app> [options]` | The *Add Container* form as data: every setting **already adapted to this server** (appdata path, network, …) plus problems (missing values, port conflicts, name conflicts) and `ready: true/false`. | no ¹ |
 | `appctl install <app> [options] --dry-run` | Shows the resulting `my-*.xml` and the `docker run` command. | no ¹ |
@@ -102,6 +103,17 @@ appctl edit example-app --add Label:com.example.backup=true \
   (`--add Label:KEY=VALUE`) instead.
 - Containers without a template (e.g. created with `docker run` or compose) cannot be edited:
   `NO_TEMPLATE`.
+
+## Docker Hub images
+
+For images that have no CA template, the Apps page offers *Search Docker Hub*. `appctl` does the same
+with CA's own function:
+
+```
+appctl search wishlist --dockerhub        # Docker Hub results: repository, stars, official
+```
+
+Docker Hub results have no ID you can use: address them by their exact `repository`.
 
 ## Options for `options`, `install` and `edit`
 
@@ -233,7 +245,9 @@ instead of `installed`. `options --edit` also returns `mode: "edit"`, `changes` 
 
 ### `search` / `info` data
 
-`search`: `{ "total": 7, "results": [ { "id", "name", "author", "repository", "repo", "deprecated", "compatible", "overview" } ] }`.
+`search`: `{ "source": "ca", "total": 7, "results": [ { "id", "name", "author", "repository", "repo", "deprecated", "compatible", "overview" } ] }`.
+`search --dockerhub`: `{ "source": "dockerhub", "total": 25, "results": [ { "name", "author", "repository", "official", "stars", "url", "overview" } ], "note" }` –
+no IDs: address a Docker Hub image by its exact `repository`.
 `info`: the same summary plus `network`, `webui`, `template_url`, `support`, `project`, `requires`
 and `config` (raw template fields).
 
@@ -248,7 +262,7 @@ and `config` (raw template fields).
 | 4 | ambiguous | `AMBIGUOUS` (app, with `candidates`), `AMBIGUOUS_FIELD` (field, with `fields`) |
 | 5 | required field without value | `MISSING_REQUIRED` (with `missing`) |
 | 6 | name in use | `NAME_CONFLICT` (with `conflicts`) |
-| 7 | environment / version | `CA_NOT_INSTALLED`, `FEED_DOWNLOAD_FAILED` (no internet / DNS), `FEED_INVALID`, `DOCKERMAN_CHANGED` (a dockerMan function the tool calls is missing), `DOCKER_NOT_RUNNING` |
+| 7 | environment / version | `CA_NOT_INSTALLED`, `FEED_DOWNLOAD_FAILED` (no internet / DNS), `FEED_INVALID`, `DOCKERMAN_CHANGED` (a dockerMan function the tool calls is missing), `DOCKER_NOT_RUNNING`, `DOCKERHUB_FAILED` (Docker Hub search failed: no internet / DNS, Docker Hub unavailable) |
 | 8 | install / apply failed | `CREATEXML_FAILED`, `UNSUPPORTED`, `PULL_FAILED`, `WRITE_FAILED`, `RUN_FAILED`, `AUTOSTART_FAILED` |
 | 9 | confirmation required | `CONFIRMATION_REQUIRED` |
 | 10 | host port in use | `PORT_CONFLICT` (with `conflicts`, each with `suggested_port`) |

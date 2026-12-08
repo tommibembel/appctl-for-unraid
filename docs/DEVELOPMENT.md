@@ -135,6 +135,12 @@ install produces the same template on both versions.
   `debug()` (`helpers.php` line 888) recurses until PHP runs out of memory, so every CA call failed
   after a reboot until the Apps tab had been opened. Created before any CA call.
 
+- Docker Hub search (`search --dockerhub`, `dockerHubSearch()`): `Apps.page` `dockerSearch()` (line 3055)
+  POSTs `{action: 'search_dockerhub', filter, page}` → **original** `exec.php` `search_dockerhub()`
+  (line 2463) via `webui-action.php`. It queries `registry.hub.docker.com/v1/search` and stores page 1
+  in `tempFiles/dockerSearch.json` (serialized, like the feed); the result IDs are positions in that file.
+  The file is deleted before each search so an old result is never read; no file and no
+  "No Matching Applications" answer → `DOCKERHUB_FAILED`.
 - Autostart: the Docker page toggle POSTs `{action: 'autostart', container, wait, auto}` to
   `dynamix.docker.manager/include/UpdateConfig.php` → **original**, via `webui-action.php`
   (`setAutostart()`).
