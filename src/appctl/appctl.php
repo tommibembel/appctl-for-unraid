@@ -109,6 +109,8 @@ can do, except Tailscale):
                              TYPE = Path|Port|Variable|Label|Device (Device: --add Device:/dev/dri).
                              Name it afterwards with --set TARGET.name=...
   --remove KEY               remove a field. Repeatable.
+  --dockerhub                options/install: <app> is an exact Docker Hub repository (from search --dockerhub,
+                             optionally :tag). Bare template: add ports, paths, variables with --add
   --autostart                enable autostart after install (Docker page toggle)
   --autostart-wait <sec>     autostart wait period
   --replace                  allow replacing an existing container/template with the same name
@@ -1064,6 +1066,7 @@ function prepare(array $o): array {
  */
 function prepareDockerHub(array $o): array {
   [$entry, $repoOverride] = resolveDockerHub($o['args'][0]);
+  warn("Docker Hub image without CA template: no ports, paths or variables are predefined – check {$entry['DockerHub']} and add them with --add");
   loadDockerMan();
   $xmlPath = runConvertDocker($entry);                        // 1. ORIGINAL CA convert_docker()
   $tplName = (string)(@simplexml_load_file($xmlPath)->Name ?? '');   // CA appends "-1" if that template name exists
@@ -1494,6 +1497,9 @@ with the same result as the Unraid WebUI. Rules:
 - Use options (or options with container=...) until data.ready is true; pass the same arguments to
   options, the dry run and the real call.
 - Labels and variables belong in fields (add), never in container_fields.ExtraParams.
+- Docker Hub images (search/options/install with dockerhub=true) are only for apps that are not in
+  CA or when the user asks. Their template is bare: ready=true does not mean configured. Ask the user
+  for ports, paths and variables (you may propose them from the image's documentation) and add them.
 - An empty value falls back to the field's default; use remove instead.
 - Every result is the same JSON as `appctl <command> --json`: check ok, data, error.code, warnings.
 Full reference: https://github.com/tommibembel/appctl-for-unraid/blob/main/docs/USAGE.md

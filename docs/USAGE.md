@@ -408,10 +408,10 @@ Clients with a JSON configuration (e.g. Claude Desktop):
 
 | Tool | Same as | Changes the server? |
 |---|---|---|
-| `search` | `appctl search` (`term`, `limit`) | no |
+| `search` | `appctl search` (`term`, `limit`, `dockerhub`) | no |
 | `info` | `appctl info` (`app`) | no |
-| `options` | `appctl options` (`app`) or `options --edit` (`container`) | no ¹ |
-| `install` | `appctl install` (`app`, `dry_run` – default `true`) | only with `dry_run: false` |
+| `options` | `appctl options` (`app`, `dockerhub`) or `options --edit` (`container`) | no ¹ |
+| `install` | `appctl install` (`app`, `dockerhub`, `dry_run` – default `true`) | only with `dry_run: false` |
 | `edit` | `appctl edit` (`container`, `template_only`, `dry_run` – default `true`) | only with `dry_run: false` |
 | `update_feed` | `appctl update-feed` | CA's feed cache in RAM |
 | `version` | `appctl version` | no |
@@ -424,6 +424,7 @@ The options of the CLI become structured arguments:
 | `--container KEY=VALUE` | `container_fields: {"KEY": "VALUE"}` |
 | `--set KEY=VALUE`, `--set KEY.prop=VALUE` | `set: {"KEY": "VALUE", "KEY.prop": "VALUE"}` |
 | `--add TYPE:TARGET=VALUE` | `add: [{"type": "TYPE", "target": "TARGET", "value": "VALUE"}]` |
+| `--dockerhub` | `dockerhub: true` |
 | `--remove KEY` | `remove: ["KEY"]` |
 | `--autostart`, `--autostart-wait N`, `--replace`, `--template-only` | `autostart: true`, `autostart_wait: N`, `replace: true`, `template_only: true` |
 | `--dry-run` / `--yes` | `dry_run: true` (default) / `dry_run: false` |

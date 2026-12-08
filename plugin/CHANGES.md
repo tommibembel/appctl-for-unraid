@@ -1,3 +1,6 @@
+###2026.12.08
+- New: `--dockerhub` for `search`, `options` and `install` – install Docker Hub images without a CA template like *Search Docker Hub* on the Apps page (CA's own search_dockerhub/convert_docker; the "test install" option is not offered)
+
 ###2026.11.16d
 - New: MCP mode `appctl mcp` – the same commands as MCP tools for AI agents and chat apps, started over SSH (no daemon, no port)
 
