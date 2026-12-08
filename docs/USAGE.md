@@ -140,7 +140,8 @@ appctl install example/app --dockerhub <same options> --yes
   `NOT_FOUND` with the closest results as `candidates`.
 - The template has no icon and no WebUI link; set them with `--container Icon=<url>` and
   `--container 'WebUI=http://[IP]:[PORT:<port>]/'`. It has no *TemplateURL*, so CA never updates the
-  template; the image update check on the Docker page works as for any container.
+  template; the image update check on the Docker page works as for any container (also with a pinned
+  tag), and the container is listed under *Installed Apps* like one installed from the WebUI.
 - `data.app` of `options`/`install` is the Docker Hub summary plus `"source": "dockerhub"`.
 - After the install the container is edited with `edit` like any other.
 
