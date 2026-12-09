@@ -82,9 +82,10 @@ Requires Unraid 7.x with the Community Applications plugin. See [INSTALL.md](doc
 
 ## Limitations
 
-- **Tested with Unraid 7.1.2, 7.1.4 and 7.4.0** (`edit`: 7.4.0) and Community Applications 2026.07.21. It uses
-  internal, non-public Unraid and CA functions, which can change with any update. Other versions
-  are not checked or blocked – using them is up to you. Preview with `--dry-run` first.
+- **Tested with Unraid 7.1.2, 7.1.4 and 7.4.0** (`edit`: 7.4.0) and Community Applications
+  2026.07.21 and 2026.11.22 (`--dockerhub`: Unraid 7.4.0 with CA 2026.11.22). It uses internal,
+  non-public Unraid and CA functions, which can change with any update. Other versions are not
+  checked or blocked – using them is up to you. Preview with `--dry-run` first.
 - The dockerMan form runs in the browser; that part is replicated in PHP and is the piece most
   likely to need an update after an Unraid release.
 - `edit` only works for containers that have a dockerMan template (created with the Docker page or
