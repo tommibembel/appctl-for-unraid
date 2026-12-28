@@ -6,11 +6,13 @@
 command line. The result is the same as clicking **Install → Apply** in the WebUI: a
 `my-<name>.xml` user template with the original CA metadata, icon, update check, *Edit* support
 and an entry under *Apps → Installed Apps*. `appctl edit` changes existing containers like
-**Edit → Apply** on the Docker page.
+**Edit → Apply** on the Docker page; `appctl update` applies image updates like **apply update**
+there, with a health check and an automatic rollback.
 
 - [Commands](#commands)
 - [Typical workflow](#typical-workflow)
 - [Changing an existing container (`edit`)](#changing-an-existing-container-edit)
+- [Updating containers (`update`)](#updating-containers-update)
 - [Options for `options`, `install` and `edit`](#options-for-options-install-and-edit)
 - [Output and `--json`](#output-and---json)
 - [Exit codes and error codes](#exit-codes-and-error-codes)
@@ -35,6 +37,9 @@ For AI agents there is a short rule set in [AGENTS.md](../AGENTS.md). Installati
 | `appctl edit <container> [options] --dry-run` | Shows the changes, the new `my-*.xml` and the `docker run` command. | no |
 | `appctl edit <container> [options] --yes` | *Edit → Apply*: write the template, recreate the container (pull image if missing, stop, remove, run). | **yes** |
 | `appctl edit <container> [options] --yes --template-only` | Only rewrite the template; the container is not touched. | **yes** (template) |
+| `appctl update --check [<container> …]` | Which containers have a newer image – the Docker page's update check. | WebUI's update status cache |
+| `appctl update <container> [options] --dry-run` | Shows what an update would do. | WebUI's update status cache |
+| `appctl update <container> [options] --yes` | *Apply update* with health check and rollback, see [Updating containers](#updating-containers-update). | **yes** |
 | `appctl mcp` | [MCP](#mcp-mode) server on stdin/stdout for AI agents and chat apps. | like the tools called |
 | `appctl update-feed` | Download / refresh the CA app feed with CA's own function (what opening the *Apps* tab does). Done automatically when the feed is missing, e.g. after a reboot. | CA's feed cache in RAM |
 | `appctl version` | Tool, Unraid and CA versions. | no |
@@ -54,7 +59,7 @@ cache in RAM (`/tmp/community.applications/tempFiles/…`). Nothing else is writ
 If more than one template matches, nothing is guessed: the command fails with `AMBIGUOUS` and
 lists the candidates (name, repository, author, ID).
 
-`install` and `edit` without `--dry-run` or `--yes` do nothing and exit with `CONFIRMATION_REQUIRED`.
+`install`, `edit` and `update` without `--dry-run` or `--yes` do nothing and exit with `CONFIRMATION_REQUIRED`.
 
 ## Typical workflow
 
@@ -104,6 +109,48 @@ appctl edit example-app --add Label:com.example.backup=true \
   (`--add Label:KEY=VALUE`) instead.
 - Containers without a template (e.g. created with `docker run` or compose) cannot be edited:
   `NO_TEMPLATE`.
+
+## Updating containers (`update`)
+
+`update` is the Docker page's **apply update** (`update_container`) for a container that has a
+template, with a way back:
+
+```
+appctl update --check                                       # which containers have a newer image
+appctl update example-app --dry-run                         # the plan, changes nothing
+appctl update example-app --yes                             # update
+appctl update example-app --yes --backup /mnt/user/appdata/example-app --notify
+```
+
+What `--yes` does:
+
+1. Pulls the new image first (no downtime yet; a failed pull changes nothing: `PULL_FAILED`).
+   If the image did not change, the container is left alone.
+2. Keeps the old image under the tag `appctl-rollback/<name>:<time>`.
+3. Stops the container (if it runs), optionally backs up a directory (`--backup`), recreates the
+   container from its template exactly like the WebUI and starts it again if it was running before.
+   A stopped container is recreated but not started (as in the WebUI).
+4. Waits until the new version is healthy: with a Docker `HEALTHCHECK` until it reports *healthy*,
+   otherwise until it has been running for 15 seconds without a restart (`--wait`, default 120 s).
+5. Healthy: the old image is removed like the WebUI does (`--keep-old` keeps it under the rollback
+   tag). Not healthy: the old image gets its original tag back, the container is recreated from it
+   and the command fails with `UPDATE_ROLLED_BACK` (exit 8) – the old version runs again. The last
+   log lines of the failed version are in `error.logs`.
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--check` | Only report available updates (all containers, or the ones named). |
+| `--backup <dir>` | Absolute host directory (e.g. the appdata folder) to back up as `<dir>.appctl-backup-<time>.tar.gz` next to it while the container is stopped. The newest 3 archives are kept. A failed backup aborts the update and starts the old container again (`BACKUP_FAILED`). |
+| `--wait <sec>` | How long the new version may take to become healthy (default 120, at least 10). |
+| `--notify` | Send the result as Unraid notification: the bell in the WebUI and every agent enabled under *Settings → Notifications* (ntfy, Telegram, Discord, …). Success has importance *normal*, failure *alert*. |
+| `--detach` | With `--yes`: run the update via `at` on the server and return at once with `at_job` and `log_file` (`/var/log/appctl/update-<name>-<time>.json`, the JSON result). For callers that are stopped by the update themselves, e.g. an AI agent running in the container it updates – combine with `--notify`. |
+| `--keep-old` | Keep the old image after a successful update. |
+| `--force` | Update even if the image is reported as up to date. |
+
+Only one update runs at a time (`UPDATE_RUNNING`). Containers with Tailscale enabled are refused
+(`UNSUPPORTED`), like `install`.
 
 ## Docker Hub images
 
@@ -273,6 +320,15 @@ new}`; template fields also have `type`, `target` and `props` – which properti
 secret fields are shown as `****`), `unchanged` (nothing to do), `template_only`, and `applied`
 instead of `installed`. `options --edit` also returns `mode: "edit"`, `changes` and `unchanged`.
 
+### `update` data
+
+`--check`: `containers` (list of `{name, image, running, update_available: true|false|null,
+has_template}` – `null` when the registry could not be asked) and `updates` (names with an update).
+Otherwise: `name`, `repository`, `template_file`, `running`, `update_available`, `backup`,
+`dry_run`, `updated`; with `--dry-run` a `plan`, after a real update `steps` and `backup_file`; with
+`--detach` `detached`, `at_job`, `log_file`. Failed updates return the error with `steps`, `logs`
+and `rolled_back`.
+
 ### `search` / `info` data
 
 `search`: `{ "source": "ca", "total": 7, "results": [ { "id", "name", "author", "repository", "repo", "deprecated", "compatible", "overview" } ] }`.
@@ -288,12 +344,12 @@ and `config` (raw template fields).
 | 0 | ok (`options` also returns 0 when `ready` is false) | – |
 | 1 | internal error | `INTERNAL`, `TEMPLATE_PATH` |
 | 2 | usage / invalid input | `USAGE`, `INVALID_NAME`, `INVALID_NETWORK`, `INVALID_VALUE`, `UNKNOWN_FIELD`, `INVALID_COMMAND` (generated command is not valid shell syntax, see [`edit`](#changing-an-existing-container-edit)) |
-| 3 | app / container not found | `NOT_FOUND`, `NO_TEMPLATE` (container exists but has no template, cannot be edited) |
+| 3 | app / container not found | `NOT_FOUND`, `NO_TEMPLATE` (container exists but has no template, cannot be edited or updated) |
 | 4 | ambiguous | `AMBIGUOUS` (app, with `candidates`), `AMBIGUOUS_FIELD` (field, with `fields`) |
 | 5 | required field without value | `MISSING_REQUIRED` (with `missing`) |
-| 6 | name in use | `NAME_CONFLICT` (with `conflicts`) |
-| 7 | environment / version | `CA_NOT_INSTALLED`, `FEED_DOWNLOAD_FAILED` (no internet / DNS), `FEED_INVALID`, `DOCKERMAN_CHANGED` (a dockerMan function the tool calls is missing), `DOCKER_NOT_RUNNING`, `DOCKERHUB_FAILED` (Docker Hub search failed: no internet / DNS, Docker Hub unavailable) |
-| 8 | install / apply failed | `CREATEXML_FAILED`, `UNSUPPORTED`, `PULL_FAILED`, `WRITE_FAILED`, `RUN_FAILED`, `AUTOSTART_FAILED` |
+| 6 | name in use / busy | `NAME_CONFLICT` (with `conflicts`), `UPDATE_RUNNING` (another update is running) |
+| 7 | environment / version | `CA_NOT_INSTALLED`, `FEED_DOWNLOAD_FAILED` (no internet / DNS), `FEED_INVALID`, `DOCKERMAN_CHANGED` (a dockerMan function the tool calls is missing), `DOCKER_NOT_RUNNING`, `DOCKERHUB_FAILED` (Docker Hub search failed: no internet / DNS, Docker Hub unavailable), `DETACH_FAILED` (`at` could not schedule the update) |
+| 8 | install / apply / update failed | `CREATEXML_FAILED`, `UNSUPPORTED`, `PULL_FAILED`, `WRITE_FAILED`, `RUN_FAILED`, `AUTOSTART_FAILED`; `update`: `UPDATE_ROLLED_BACK` (new version not healthy, old version running again), `ROLLBACK_FAILED` (rollback failed too – `rollback_image` holds the old image), `UPDATE_FAILED`, `BACKUP_FAILED` |
 | 9 | confirmation required | `CONFIRMATION_REQUIRED` |
 | 10 | host port in use | `PORT_CONFLICT` (with `conflicts`, each with `suggested_port`) |
 
@@ -414,6 +470,7 @@ Clients with a JSON configuration (e.g. Claude Desktop):
 | `options` | `appctl options` (`app`, `dockerhub`) or `options --edit` (`container`) | no ¹ |
 | `install` | `appctl install` (`app`, `dockerhub`, `dry_run` – default `true`) | only with `dry_run: false` |
 | `edit` | `appctl edit` (`container`, `template_only`, `dry_run` – default `true`) | only with `dry_run: false` |
+| `update` | `appctl update` (`container`, `check`, `backup`, `wait`, `detach`, `notify`, `keep_old`, `force`, `dry_run` – default `true`) | only with `dry_run: false` |
 | `update_feed` | `appctl update-feed` | CA's feed cache in RAM |
 | `version` | `appctl version` | no |
 
@@ -433,7 +490,7 @@ The options of the CLI become structured arguments:
 Every tool result is one text block with exactly the JSON of `appctl <command> --json`
 ([Output](#output-and---json)); errors are additionally flagged with `isError`. The server sends the
 agent rules from [AGENTS.md](../AGENTS.md) as instructions at startup. MCP clients usually ask before
-each tool call; `install` and `edit` are marked as destructive.
+each tool call; `install`, `edit` and `update` are marked as destructive.
 
 Anyone who can use this MCP server can install and change containers on the server – add it only to
 clients you trust, like an SSH key.

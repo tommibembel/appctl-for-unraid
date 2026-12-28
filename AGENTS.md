@@ -55,6 +55,11 @@ rules below apply unchanged.
    `DOCKERMAN_CHANGED` means this Unraid version lacks a function the tool needs.
 8. **`edit --yes` recreates the container** (short downtime, like *Apply* in the WebUI). Show the
    `changes` from `--dry-run` and get a "yes" first, just like for an install.
+9. **`update --yes` recreates the container too.** `update --check` is read-only; for a real update
+   show the `plan` from `--dry-run` and get a "yes" first (unless the user has explicitly allowed
+   unattended updates). Update one container at a time and check the result before the next one.
+   If you run **inside the container you update**, use `--detach --notify`: you are stopped during
+   the update and cannot report the result yourself; read `log_file` afterwards.
 
 ## Workflow
 
@@ -74,6 +79,19 @@ rules below apply unchanged.
 4. confirm     wait for the user's "yes"
 5. install     appctl install <app> <same arguments> --yes --json
                -> report data.steps; on error report error.message and stop
+```
+
+Updating containers:
+
+```
+1. check       appctl update --check --json
+               -> data.updates = containers with a newer image; tell the user
+2. preview     appctl update <container> [--backup <appdata dir>] [--notify] --dry-run --json
+               -> show data.plan
+3. confirm     wait for the user's "yes"
+4. update      the same command with --yes (add --detach when you run inside that container)
+               -> UPDATE_ROLLED_BACK: the new version did not come up, the old one runs again;
+                  report error.logs to the user, do not retry blindly
 ```
 
 Changing an existing container (same loop, other commands):
@@ -133,7 +151,10 @@ What to ask in step 2 – keep it short:
 | `INVALID_VALUE`, `INVALID_NETWORK`, `INVALID_NAME`, `USAGE` | Fix the argument (the message says what is allowed). |
 | `CONFIRMATION_REQUIRED` | You forgot `--dry-run`/`--yes`. |
 | `UNSUPPORTED` | Template needs a feature the tool lacks (e.g. Tailscale) – tell the user. |
-| `PULL_FAILED`, `RUN_FAILED`, `WRITE_FAILED`, `AUTOSTART_FAILED` | Report `message` (and `output`/`hint`) to the user; do not retry blindly. After `RUN_FAILED` the template is saved; a retry needs `--replace`. |
+| `UPDATE_ROLLED_BACK` | The new version was not healthy; the old one runs again. Report `error.message` and `error.logs`; do not retry blindly. |
+| `ROLLBACK_FAILED` | Serious: the container may be down. Report at once, with `error.rollback_image` (the old image is kept under that tag). |
+| `UPDATE_RUNNING` | Another update is running; wait for it to finish. |
+| `PULL_FAILED`, `RUN_FAILED`, `WRITE_FAILED`, `AUTOSTART_FAILED`, `BACKUP_FAILED`, `UPDATE_FAILED` | Report `message` (and `output`/`hint`) to the user; do not retry blindly. After `RUN_FAILED` the template is saved; a retry needs `--replace`. |
 | exit 7 codes | Report to the user (rule 7). `DOCKERHUB_FAILED`: Docker Hub search failed (no internet / Docker Hub down). |
 
 ## Gotchas

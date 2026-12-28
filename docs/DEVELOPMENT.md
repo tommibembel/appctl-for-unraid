@@ -123,7 +123,25 @@ user's own); `library/`, `registry.hub.docker.com/`, `docker.io/` are stripped f
   `options`: `xmlToCommand()` inserts `ExtraParams`/`PostArgs` unquoted, and dockerMan runs the
   command with `popen()`.
 
-### 5. Differences between Unraid versions
+### 5. `update`: apply update with a way back
+
+- Check: `DockerUpdate::reloadUpdateStatus($image)` + `getUpdateStatus($image)` — **original** (what
+  *check for updates* on the Docker page runs per image via `getAllInfo(true)`); it refreshes
+  `/var/lib/docker/unraid-update-status.json` like the WebUI.
+- Update: `scripts/update_container` (7.4) — **replicated** in `cmdUpdate()` / `recreateContainer()`:
+  `getUserTemplate()`, `xmlToCommand($tmpl)`, `pullImage()`, `stopContainer()` (graceful),
+  `removeContainer()`, the command with `docker run -d` if the container was running, then
+  `connectExtraNetworks()` and `addRoute()`; the old image is removed with `removeImage()` like the
+  original does with the orphan image. The original functions are called; only the order is copied.
+- Deviations: the pull happens before anything else and an unchanged image ends the update; the old
+  image is tagged `appctl-rollback/<name>:<time>` before the container is touched and only removed
+  after the health check; on failure it gets the repository tag back and the container is recreated
+  from the unchanged template (= the original command). Tailscale (the original creates a preliminary
+  container to read entrypoint and cmd) is not supported.
+- `--detach` writes nothing permanent: one `at` job that runs the same command with `--json` into
+  `/var/log/appctl/` (RAM). A lock file in `/var/run` prevents two updates at the same time.
+
+### 6. Differences between Unraid versions
 
 The same code supports 7.1.x and 7.4. Newer form fields are detected by the dockerMan functions
 that came with them (`newerFormFields()`), not by version numbers:
@@ -203,7 +221,11 @@ stops with `DOCKERMAN_CHANGED` instead of a PHP fatal error.
 4. `edit`: on that test container, save `appctl edit <name> <changes> --dry-run --json` (`.data.xml`),
    make the same changes in the WebUI (*Edit → Apply*) and compare the written `my-*.xml`: identical
    except `DateInstalled`. Also try a rename of a running and of a stopped container.
-5. Update the tested versions in the README (Limitations), add a changelog entry, tag a release.
+5. `update`: on a test container whose old image differs from the remote one, run
+   `update --dry-run`, then `--yes`; check the Docker page (*up-to-date*, *Edit* unchanged). For the
+   rollback use a test container whose new image does not start (e.g. a command that only works with
+   the old image version) and check that the old version runs again afterwards.
+6. Update the tested versions in the README (Limitations), add a changelog entry, tag a release.
 
 ## Local testing
 
@@ -215,7 +237,8 @@ scp src/appctl/*.php root@unraid:/tmp/appctl/
 ssh root@unraid 'php /tmp/appctl/appctl.php options <app> --name test --json'
 ```
 
-Read-only commands (`search`, `info`, `options`, `install --dry-run`, `edit --dry-run`) are safe to run on a
+Read-only commands (`search`, `info`, `options`, `install --dry-run`, `edit --dry-run`, `update --check`,
+`update --dry-run`) are safe to run on a
 production server. `appctl.php` can be included without running `main()` by defining
 `APPCTL_NO_MAIN` first – useful for testing single functions.
 
