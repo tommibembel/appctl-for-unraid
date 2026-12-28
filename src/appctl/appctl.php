@@ -1695,7 +1695,8 @@ function detachUpdate(array $u, array $o): array {
   $args = ['update', $u['name'], '--yes', '--json', '--wait', (string)$o['wait']];
   if ($o['backup'] !== null) array_push($args, '--backup', $o['backup']);
   foreach (['notify' => '--notify', 'force' => '--force', 'keepOld' => '--keep-old'] as $k => $flag) if ($o[$k]) $args[] = $flag;
-  $line = '/usr/local/bin/appctl '.implode(' ', array_map('escapeshellarg', $args)).' > '.escapeshellarg($log).' 2>&1';
+  // the PHP file that runs now, not /usr/local/bin/appctl: a test copy or an older install must not take over
+  $line = escapeshellarg(PHP_BINARY ?: '/usr/bin/php').' '.escapeshellarg(realpath(__FILE__)).' '.implode(' ', array_map('escapeshellarg', $args)).' > '.escapeshellarg($log).' 2>&1';
   exec('echo '.escapeshellarg($line).' | at now 2>&1', $out, $rc);
   $out = implode("\n", $out);
   if ($rc !== 0 || !preg_match('/job (\d+)/', $out, $m)) {
@@ -1784,10 +1785,11 @@ function cmdUpdate(array $o): array {
     if ($rollback && $o['keepOld']) {
       $steps[] = "old image kept as $rollback (--keep-old)";
     } elseif ($rollback) {
-      dockerCli('rmi '.escapeshellarg($rollback));
+      dockerCli('rmi '.escapeshellarg($rollback));                    // if that was its last tag, docker removes the image right away
       if ($u['old_image_id'] !== $newId) {
         $DockerClient->flushCaches();
-        if ($DockerClient->removeImage($u['old_image_id']) === true) $steps[] = 'removed old image';   // ORIGINAL, as update_container
+        if (dockerCli('image inspect '.escapeshellarg($u['old_image_id']))[0] !== 0) $steps[] = 'removed old image';
+        elseif ($DockerClient->removeImage($u['old_image_id']) === true) $steps[] = 'removed old image';   // ORIGINAL, as update_container
         else warn('The old image could not be removed (still used by another container?)');
       }
     }
@@ -1808,6 +1810,10 @@ function cmdUpdate(array $o): array {
                    ['logs' => $logs, 'rolled_back' => false, 'rollback_image' => $rollback]);
   dockerCli('rmi '.escapeshellarg($rollback));
   $steps[] = 'rollback: old version is running again';
+  if ($newId && $newId !== $u['old_image_id'] && dockerCli('image inspect '.escapeshellarg($newId))[0] === 0) {
+    $DockerClient->flushCaches();                                      // the failed new image is untagged now – do not leave it behind
+    if ($DockerClient->removeImage($newId) === true) $steps[] = 'rollback: removed the failed new image';
+  }
   $fail('UPDATE_ROLLED_BACK', "New version of {$u['name']} failed ($reason) – rolled back to the old version", ['logs' => $logs, 'rolled_back' => true]);
 }
 
