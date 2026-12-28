@@ -40,6 +40,10 @@ like a click in the WebUI. Details: [DEVELOPMENT.md](docs/DEVELOPMENT.md).
 - `search`, `info`, `options`, `install --dry-run`, `install --yes`, `update-feed`
 - **`edit`**: change an existing container like *Edit → Apply* on the Docker page (labels, ports,
   paths, rename, …), with a list of changes before anything happens and `--template-only`
+- **`update`**: apply image updates like *apply update* on the Docker page – pull first, health
+  check after the restart, automatic rollback to the old image if the new one does not come up,
+  optional backup of the appdata folder, result as Unraid notification, `--detach` for agents that
+  update the container they run in; `update --check` lists available updates
 - **Docker Hub images** without a CA template (`--dockerhub`), like *Search Docker Hub* on the
   Apps page
 - Works right after a reboot: the Community Applications app feed is downloaded automatically
@@ -88,7 +92,8 @@ Requires Unraid 7.x with the Community Applications plugin. See [INSTALL.md](doc
   checked or blocked – using them is up to you. Preview with `--dry-run` first.
 - The dockerMan form runs in the browser; that part is replicated in PHP and is the piece most
   likely to need an update after an Unraid release.
-- `edit` only works for containers that have a dockerMan template (created with the Docker page or
+- `update` is new and was tested on Unraid 7.4.0 only.
+- `edit` and `update` only work for containers that have a dockerMan template (created with the Docker page or
   Community Applications), not for containers created with `docker run` or compose.
 - No Tailscale integration yet ([issue #1](https://github.com/tommibembel/appctl-for-unraid/issues/1)).
 - Docker containers only (no plugins from CA).

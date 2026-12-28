@@ -6,7 +6,8 @@
  *
  * Installs Docker apps from the Unraid Community Applications (CA) store from
  * the command line, producing the same result as "Install" -> "Apply" in the WebUI;
- * `edit` changes existing containers like "Edit" -> "Apply" on the Docker page.
+ * `edit` changes existing containers like "Edit" -> "Apply" on the Docker page;
+ * `update` applies image updates like "apply update" there, with health check and rollback.
  *
  * Pipeline (mirrors the WebUI):
  *   1. CA "Install" click  -> ORIGINAL createXML() (community.applications/include/exec.php)
@@ -83,6 +84,10 @@ Usage:
   appctl edit <container> [options] --dry-run   show changes, resulting template + docker command
   appctl edit <container> [options] --yes       Edit -> Apply: rewrite template, recreate container
              [--template-only]                 only rewrite the template, leave the container untouched
+  appctl update --check [<container> ...] [--json]
+                                               which containers have a newer image (Docker page update check)
+  appctl update <container> [options] --dry-run show what an update would do
+  appctl update <container> [options] --yes     pull, recreate, check health, roll back on failure
   appctl mcp                                     MCP server on stdin/stdout for AI agents
                                                    (e.g. command: ssh <unraid-host> appctl mcp)
   appctl update-feed [--json]                    download / refresh the CA app feed (done automatically when missing)
@@ -120,12 +125,22 @@ can do, except Tailscale):
 
 Order of field operations: --remove, then --add, then --set.
 
+Options for `update`:
+  --backup <dir>             back up this host directory (tar.gz next to it) while the container is stopped
+  --wait <sec>               how long the new version may take to become healthy (default 120)
+  --detach                   with --yes: run the update via `at` on the server and return at once
+                             (result as JSON in /var/log/appctl/; for agents inside the container itself)
+  --notify                   send the result as Unraid notification (bell + configured agents)
+  --keep-old                 keep the old image (tag appctl-rollback/<name>:<time>) after a successful update
+  --force                    update even if the image is reported as up to date
+
 Documentation: https://github.com/tommibembel/appctl-for-unraid
   docs/USAGE.md (all options, JSON, error codes) – AGENTS.md (rules for AI agents)
 
 Exit codes: 0 ok, 2 usage, 3 not found, 4 ambiguous, 5 required field missing,
             6 name conflict, 7 environment/version problem, 8 install failed,
             9 confirmation required (use --dry-run or --yes), 10 host port in use,
+            8 also for a failed update (UPDATE_ROLLED_BACK: old version running again),
             2 also for INVALID_COMMAND (generated command is not valid shell syntax),
             1 internal error
 
@@ -137,13 +152,15 @@ function defaultOptions(): array {
   return ['cmd' => null, 'args' => [], 'json' => false, 'limit' => 20, 'name' => null, 'set' => [],
           'container' => [], 'add' => [], 'remove' => [], 'network' => null, 'ip' => null,
           'replace' => false, 'dry' => false, 'yes' => false, 'edit' => false, 'templateOnly' => false,
-          'autostart' => false, 'autostartWait' => null, 'dockerhub' => false];
+          'autostart' => false, 'autostartWait' => null, 'dockerhub' => false,
+          'check' => false, 'backup' => null, 'wait' => 120, 'detach' => false, 'notify' => false,
+          'keepOld' => false, 'force' => false];
 }
 
 function parseArgs(array $argv): array {
   $o = defaultOptions();
   $valueOpts = ['--limit' => 'limit', '--name' => 'name', '--network' => 'network', '--ip' => 'ip',
-                '--autostart-wait' => 'autostartWait'];
+                '--autostart-wait' => 'autostartWait', '--backup' => 'backup', '--wait' => 'wait'];
   $kvOpts = ['--set' => 'set', '--container' => 'container'];
   $listOpts = ['--add' => 'add', '--remove' => 'remove'];
   for ($i = 1; $i < count($argv); $i++) {
@@ -160,6 +177,11 @@ function parseArgs(array $argv): array {
       case '--template-only': $o['templateOnly'] = true; break;
       case '--autostart': $o['autostart'] = true; break;
       case '--dockerhub': $o['dockerhub'] = true; break;
+      case '--check': $o['check'] = true; break;
+      case '--detach': $o['detach'] = true; break;
+      case '--notify': $o['notify'] = true; break;
+      case '--keep-old': $o['keepOld'] = true; break;
+      case '--force': $o['force'] = true; break;
       case '--help': case '-h': $o['cmd'] = 'help'; break;
       default:
         if (isset($kvOpts[$a])) {
@@ -194,6 +216,9 @@ function normalizeOptions(array $o): array {
     $alias = ['name' => 'name', 'network' => 'network', 'myip' => 'ip'][strtolower($key)] ?? null;
     if ($alias) { $o[$alias] = $val; unset($o['container'][$k]); }
   }
+  if (!ctype_digit((string)$o['wait']) || (int)$o['wait'] < 10) throw new AppctlError('USAGE', '--wait expects seconds (at least 10)', EXIT_USAGE);
+  $o['wait'] = (int)$o['wait'];
+  if ($o['backup'] !== null && !str_starts_with($o['backup'], '/')) throw new AppctlError('USAGE', '--backup expects an absolute host path', EXIT_USAGE);
   if ($o['autostartWait'] !== null) {
     if (!ctype_digit($o['autostartWait'])) throw new AppctlError('USAGE', '--autostart-wait expects seconds', EXIT_USAGE);
     $o['autostart'] = true;
@@ -1484,6 +1509,309 @@ function writeTemplate(string $postXML, string $Name, string $Repository, string
 }
 
 #################################################################
+# Update (Docker page: "update ready" -> "apply update")
+#################################################################
+
+const APPCTL_UPDATE_LOCK   = '/var/run/appctl-update.lock';
+const APPCTL_UPDATE_LOGDIR = '/var/log/appctl';
+const APPCTL_ROLLBACK_REPO = 'appctl-rollback';
+const APPCTL_STABLE_SECS   = 15;    // without a HEALTHCHECK the new container must stay up this long
+const APPCTL_BACKUPS_KEEP  = 3;     // --backup keeps the newest N archives per directory
+
+/** Containers managed by dockerMan (created on the Docker page or via CA). */
+function managedContainers(): array {
+  global $DockerClient, $DockerTemplates;
+  $out = [];
+  foreach ($DockerClient->getDockerContainers() as $ct) {
+    if (($ct['Manager'] ?? '') !== 'dockerman') continue;
+    $out[$ct['Name']] = ['name' => $ct['Name'], 'image' => $ct['Image'], 'running' => (bool)$ct['Running'],
+                         'template' => $DockerTemplates->getUserTemplate($ct['Name']) ?: null];
+  }
+  uksort($out, 'strnatcasecmp');
+  return $out;
+}
+
+/**
+ * ORIGINAL update check of the Docker page (getAllInfo(true) -> DockerUpdate::reloadUpdateStatus()
+ * per image, then DockerUpdate::getUpdateStatus()). true = up to date, false = update available,
+ * null = unknown (registry not reachable, locally built image, ...). Like the WebUI it refreshes
+ * /var/lib/docker/unraid-update-status.json.
+ */
+function updateStatus(string $image): ?bool {
+  global $DockerUpdate;
+  $DockerUpdate->reloadUpdateStatus($image);
+  return $DockerUpdate->getUpdateStatus($image);
+}
+
+/** `update --check [container ...]`: which containers have a newer image. */
+function cmdUpdateCheck(array $o): array {
+  loadDockerMan();
+  $all = managedContainers();
+  foreach ($o['args'] as $n) {
+    if (!isset($all[$n])) throw new AppctlError('NOT_FOUND', "No container '$n' managed by the Docker page", EXIT_NOT_FOUND);
+  }
+  $res = [];
+  foreach ($o['args'] ? array_intersect_key($all, array_flip($o['args'])) : $all as $c) {
+    $st = updateStatus($c['image']);
+    $res[] = ['name' => $c['name'], 'image' => $c['image'], 'running' => $c['running'],
+              'update_available' => $st === null ? null : !$st, 'has_template' => $c['template'] !== null];
+  }
+  return ['containers' => $res,
+          'updates' => array_values(array_column(array_filter($res, fn($r) => $r['update_available'] === true), 'name'))];
+}
+
+/** docker CLI (tag/rmi/logs have no dockerMan helper); returns [exit code, output]. */
+function dockerCli(string $args): array {
+  exec("docker $args 2>&1", $out, $rc);
+  return [$rc, trim(implode("\n", $out))];
+}
+
+function containerState(string $name): ?array {
+  global $DockerClient;
+  $info = $DockerClient->getContainerDetails($name);
+  return is_array($info) && isset($info['State']) ? $info : null;
+}
+
+/**
+ * Wait until the recreated container is healthy: with a HEALTHCHECK until "healthy", without one
+ * until it has been running APPCTL_STABLE_SECS without a restart. Returns [ok, reason].
+ */
+function waitHealthy(string $name, int $timeout): array {
+  $deadline = time() + $timeout;
+  $restarts = null; $upSince = null;
+  while (true) {
+    $info = containerState($name);
+    if (!$info) return [false, 'container disappeared'];
+    $s = $info['State'];
+    $restarts ??= (int)($info['RestartCount'] ?? 0);
+    if (($s['Status'] ?? '') === 'restarting' || (int)($info['RestartCount'] ?? 0) > $restarts) return [false, 'container keeps restarting'];
+    if (empty($s['Running'])) return [false, 'container stopped (exit code '.($s['ExitCode'] ?? '?').')'];
+    $health = $s['Health']['Status'] ?? null;
+    if ($health === 'healthy') return [true, 'health check: healthy'];
+    if ($health === 'unhealthy') return [false, 'health check: unhealthy'];
+    if ($health === null) {
+      $upSince ??= time();
+      if (time() - $upSince >= APPCTL_STABLE_SECS) return [true, 'running '.APPCTL_STABLE_SECS.'s without restart'];
+    }
+    if (time() >= $deadline) return [false, $health !== null ? "health check still '$health' after {$timeout}s" : "not stable after {$timeout}s"];
+    sleep(2);
+  }
+}
+
+/** --backup: tar.gz of a host directory, written next to it; keeps the newest APPCTL_BACKUPS_KEEP. */
+function backupDir(string $dir): string {
+  $dir = rtrim($dir, '/');
+  $dest = "$dir.appctl-backup-".date('Ymd-His').'.tar.gz';
+  exec('tar -czf '.escapeshellarg($dest).' -C '.escapeshellarg(dirname($dir)).' '.escapeshellarg(basename($dir)).' 2>&1', $lines, $rc);
+  if ($rc !== 0) {
+    @unlink($dest);
+    throw new AppctlError('BACKUP_FAILED', "Backup of $dir failed (tar exit $rc): ".trim(implode("\n", $lines)), EXIT_INSTALL_FAIL);
+  }
+  $all = glob("$dir.appctl-backup-*.tar.gz") ?: [];
+  rsort($all);
+  foreach (array_slice($all, APPCTL_BACKUPS_KEEP) as $f) @unlink($f);
+  return $dest;
+}
+
+/** --notify: Unraid's own notification system (WebUI bell plus every enabled agent: ntfy, Telegram, …). */
+function notifyUnraid(string $subject, string $description, string $importance): void {
+  $script = APPCTL_DOCROOT.'/webGui/scripts/notify';
+  if (!is_file($script)) { warn('Unraid notify script not found – no notification sent'); return; }
+  exec(escapeshellarg($script).' -e appctl -s '.escapeshellarg($subject).' -d '.escapeshellarg($description).
+       ' -i '.escapeshellarg($importance).' >/dev/null 2>&1');
+}
+
+/** Docker-safe tag for the copy of the old image that is kept until the update succeeded. */
+function rollbackTag(string $name): string {
+  $n = trim(preg_replace('/[^a-z0-9_.-]+/', '-', strtolower($name)), '-.') ?: 'container';
+  return APPCTL_ROLLBACK_REPO."/$n:".date('Ymd-His');
+}
+
+/** What `update` needs to know about a container, without changing anything. */
+function prepareUpdate(array $o): array {
+  global $DockerTemplates, $DockerClient;
+  if (count($o['args']) !== 1) throw new AppctlError('USAGE', 'update needs exactly one container name (or --check)', EXIT_USAGE);
+  loadDockerMan();
+  $name = $o['args'][0];
+  $tmpl = $DockerTemplates->getUserTemplate($name);                // ORIGINAL (update_container does the same)
+  if (!$tmpl) {
+    if ($DockerClient->doesContainerExist($name)) {
+      throw new AppctlError('NO_TEMPLATE', "Container '$name' has no template (not created with the Docker page or Community Applications) – it cannot be updated like in the WebUI", EXIT_NOT_FOUND);
+    }
+    throw new AppctlError('NOT_FOUND', "No container or template named '$name'", EXIT_NOT_FOUND);
+  }
+  $xml = file_get_contents($tmpl);
+  if (getXmlVal($xml, 'TailscaleEnabled') === 'true') {
+    throw new AppctlError('UNSUPPORTED', "Container '$name' uses Tailscale – update it on the Docker page", EXIT_INSTALL_FAIL);
+  }
+  if ($o['backup'] !== null && !is_dir($o['backup'])) {
+    throw new AppctlError('INVALID_VALUE', "--backup: '{$o['backup']}' is not a directory on the server", EXIT_USAGE);
+  }
+  [$cmd, $Name, $Repository] = xmlToCommand($tmpl);                // ORIGINAL
+  $info = containerState($Name);
+  $status = updateStatus($Repository);
+  if ($status === null) warn("Update status of $Repository is unknown (registry not reachable or local image) – it is pulled anyway");
+  return ['name' => $Name, 'repository' => $Repository, 'template_file' => $tmpl, 'command' => $cmd,
+          'network' => getXmlVal($xml, 'Network'), 'extra_networks' => getXmlVal($xml, 'ExtraNetworks'),
+          'container_exists' => $info !== null, 'running' => !empty($info['State']['Running']),
+          'old_image_id' => $info['Image'] ?? $DockerClient->getImageID($Repository),
+          'update_available' => $status === null ? null : !$status];
+}
+
+/** Recreate the container from its template – REPLICATED: update_container (7.4), the part after the pull. */
+function recreateContainer(array $u, bool $start): array {
+  global $DockerClient;
+  $steps = [];
+  $DockerClient->flushCaches();
+  if ($DockerClient->doesContainerExist($u['name'])) {
+    removeContainer($u['name'], false, false);                       // ORIGINAL
+    $steps[] = "removed container {$u['name']}";
+  }
+  $cmd = $start ? str_replace('/docker create ', '/docker run -d ', $u['command']) : $u['command'];
+  $proc = popen("$cmd 2>&1", 'r');
+  $output = '';
+  while (($line = fgets($proc)) !== false) $output .= $line;
+  $rc = pclose($proc);
+  if ($rc !== 0) return [false, $steps, 'docker '.($start ? 'run' : 'create')." failed (exit $rc): ".trim($output)];
+  $steps[] = $start ? 'started container' : 'created container (not started: it was not running before)';
+  if (function_exists('connectExtraNetworks') && $u['extra_networks'] !== ''
+      && !connectExtraNetworks($u['name'], $u['extra_networks'], $u['network'], false)) {
+    warn('Container created, but connecting the additional networks failed – check them on the Docker page');
+  }
+  if ($start) addRoute($u['name']);                                 // ORIGINAL (route for remote WireGuard access)
+  $DockerClient->flushCaches();
+  return [true, $steps, null];
+}
+
+/** Last log lines of a container, for the report when a new version does not come up. */
+function containerLogTail(string $name, int $lines = 30): string {
+  return dockerCli('logs --tail '.(int)$lines.' '.escapeshellarg($name))[1];
+}
+
+/** --detach: run the same update via `at` on the server, so it survives the caller (e.g. an agent in the container being updated). */
+function detachUpdate(array $u, array $o): array {
+  @mkdir(APPCTL_UPDATE_LOGDIR, 0755, true);
+  $log = APPCTL_UPDATE_LOGDIR.'/update-'.preg_replace('/[^A-Za-z0-9_.-]/', '_', $u['name']).'-'.date('Ymd-His').'.json';
+  $args = ['update', $u['name'], '--yes', '--json', '--wait', (string)$o['wait']];
+  if ($o['backup'] !== null) array_push($args, '--backup', $o['backup']);
+  foreach (['notify' => '--notify', 'force' => '--force', 'keepOld' => '--keep-old'] as $k => $flag) if ($o[$k]) $args[] = $flag;
+  $line = '/usr/local/bin/appctl '.implode(' ', array_map('escapeshellarg', $args)).' > '.escapeshellarg($log).' 2>&1';
+  exec('echo '.escapeshellarg($line).' | at now 2>&1', $out, $rc);
+  $out = implode("\n", $out);
+  if ($rc !== 0 || !preg_match('/job (\d+)/', $out, $m)) {
+    throw new AppctlError('DETACH_FAILED', 'Scheduling the update with at failed: '.trim($out), EXIT_ENVIRONMENT);
+  }
+  return ['name' => $u['name'], 'repository' => $u['repository'], 'detached' => true, 'at_job' => (int)$m[1],
+          'log_file' => $log, 'notify' => $o['notify'],
+          'steps' => ["scheduled as at job {$m[1]}; result (JSON) in $log".($o['notify'] ? '; Unraid notification when done' : '')]];
+}
+
+/**
+ * `update <container>`: "apply update" of the Docker page (update_container) with a way back. The
+ * new image is pulled first (no downtime); the old image is kept under a rollback tag until the new
+ * container is healthy; if it is not, the container is recreated from the old image.
+ */
+function cmdUpdate(array $o): array {
+  global $DockerClient;
+  if ($o['check']) return cmdUpdateCheck($o);
+  checkConfirm($o, 'update');
+  if ($o['detach'] && !$o['yes']) throw new AppctlError('USAGE', '--detach only works with --yes', EXIT_USAGE);
+  $lock = fopen(APPCTL_UPDATE_LOCK, 'c');
+  if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+    throw new AppctlError('UPDATE_RUNNING', 'Another appctl update is running – try again when it has finished', EXIT_CONFLICT);
+  }
+  $u = prepareUpdate($o);
+  $result = ['name' => $u['name'], 'repository' => $u['repository'], 'template_file' => $u['template_file'],
+             'running' => $u['running'], 'update_available' => $u['update_available'], 'backup' => $o['backup']];
+  if ($u['update_available'] === false && !$o['force']) {
+    return $result + ['dry_run' => $o['dry'], 'updated' => false, 'steps' => ['already up to date – nothing to do (--force updates anyway)']];
+  }
+  if ($o['dry']) {
+    $plan = ["pull {$u['repository']}", 'keep the old image as '.APPCTL_ROLLBACK_REPO.'/… until the new container is healthy'];
+    if ($u['running']) $plan[] = 'stop the container';
+    if ($o['backup'] !== null) $plan[] = "back up {$o['backup']} (tar.gz next to it, newest ".APPCTL_BACKUPS_KEEP.' kept)';
+    $plan[] = 'recreate the container from its template'.($u['running'] ? ' and start it' : ' (not started: it is not running now)');
+    if ($u['running']) $plan[] = "wait up to {$o['wait']}s until it is healthy, otherwise roll back to the old image";
+    $plan[] = $o['keepOld'] ? 'keep the old image (--keep-old)' : 'remove the old image (as the WebUI does)';
+    if ($o['notify']) $plan[] = 'Unraid notification with the result';
+    return $result + ['dry_run' => true, 'updated' => false, 'plan' => $plan];
+  }
+  if ($o['detach']) { flock($lock, LOCK_UN); return $result + detachUpdate($u, $o) + ['dry_run' => false, 'updated' => false]; }
+
+  $steps = [];
+  $fail = function (string $code, string $msg, array $extra = []) use (&$steps, $u, $o) {
+    if ($o['notify']) notifyUnraid("appctl: update of {$u['name']} failed", $msg, 'alert');
+    throw new AppctlError($code, $msg, EXIT_INSTALL_FAIL, ['steps' => $steps] + $extra);
+  };
+  // 1. Pull first: no downtime yet, a failed pull changes nothing. ORIGINAL pullImage() also stores the new digest.
+  if (!pullImage($u['name'], $u['repository'], false)) $fail('PULL_FAILED', "Pulling image {$u['repository']} failed");
+  $steps[] = "pulled {$u['repository']}";
+  $DockerClient->flushCaches();
+  $newId = $DockerClient->getImageID($u['repository']);
+  if ($u['container_exists'] && $newId && $newId === $u['old_image_id'] && !$o['force']) {
+    return $result + ['dry_run' => false, 'updated' => false, 'steps' => array_merge($steps, ['image unchanged – container left as it is'])];
+  }
+  // 2. Keep the old image (the way back) – without a tag it would be removed or pruned.
+  $rollback = null;
+  if ($u['old_image_id']) {
+    $rollback = rollbackTag($u['name']);
+    [$rc, $out] = dockerCli('tag '.escapeshellarg($u['old_image_id']).' '.escapeshellarg($rollback));
+    if ($rc !== 0) $fail('UPDATE_FAILED', "Could not keep the old image as $rollback: $out");
+    $steps[] = "kept old image as $rollback";
+  } else {
+    warn('No old image found – a rollback is not possible');
+  }
+  // 3. Stop gracefully (like update_container), back up, recreate, check.
+  if ($u['running']) { stopContainer($u['name'], false, false); $steps[] = "stopped {$u['name']}"; }   // ORIGINAL
+  $backupFile = null;
+  if ($o['backup'] !== null) {
+    try {
+      $backupFile = backupDir($o['backup']);
+      $steps[] = "backup: $backupFile";
+    } catch (AppctlError $e) {
+      if ($u['running']) { $DockerClient->startContainer($u['name']); $steps[] = "started {$u['name']} again (old version)"; }
+      if ($rollback) dockerCli('rmi '.escapeshellarg($rollback));
+      $fail('BACKUP_FAILED', $e->getMessage().' – update not applied, the old container runs as before');
+    }
+  }
+  [$ok, $s, $reason] = recreateContainer($u, $u['running']);
+  $steps = array_merge($steps, $s);
+  if ($ok && $u['running']) {
+    [$ok, $reason] = waitHealthy($u['name'], $o['wait']);
+    $steps[] = ($ok ? 'new version is healthy: ' : 'new version is NOT healthy: ').$reason;
+  }
+  if ($ok) {
+    if ($rollback && $o['keepOld']) {
+      $steps[] = "old image kept as $rollback (--keep-old)";
+    } elseif ($rollback) {
+      dockerCli('rmi '.escapeshellarg($rollback));
+      if ($u['old_image_id'] !== $newId) {
+        $DockerClient->flushCaches();
+        if ($DockerClient->removeImage($u['old_image_id']) === true) $steps[] = 'removed old image';   // ORIGINAL, as update_container
+        else warn('The old image could not be removed (still used by another container?)');
+      }
+    }
+    if ($o['notify']) notifyUnraid("appctl: {$u['name']} updated", "{$u['repository']} – $reason", 'normal');
+    return $result + ['dry_run' => false, 'updated' => true, 'backup_file' => $backupFile, 'steps' => $steps];
+  }
+  // 4. Roll back: give the old image its original tag again and recreate the container from the same template.
+  $logs = containerLogTail($u['name']);
+  if (!$rollback) $fail('UPDATE_FAILED', "New version of {$u['name']} failed ($reason) and no old image is available", ['logs' => $logs, 'rolled_back' => false]);
+  [$rc, $out] = dockerCli('tag '.escapeshellarg($u['old_image_id']).' '.escapeshellarg(DockerUtil::ensureImageTag($u['repository'])));
+  if ($rc !== 0) $fail('ROLLBACK_FAILED', "New version failed ($reason); re-tagging the old image failed: $out – old image: $rollback",
+                       ['logs' => $logs, 'rolled_back' => false, 'rollback_image' => $rollback]);
+  [$rok, $s, $rerr] = recreateContainer($u, $u['running']);
+  $steps = array_merge($steps, array_map(fn($x) => "rollback: $x", $s));
+  if ($rok && $u['running']) [$rok, $rerr] = waitHealthy($u['name'], $o['wait']);
+  updateStatus($u['repository']);                                     // the Docker page shows "update ready" again
+  if (!$rok) $fail('ROLLBACK_FAILED', "New version failed ($reason) and the rollback failed too ($rerr) – old image: $rollback",
+                   ['logs' => $logs, 'rolled_back' => false, 'rollback_image' => $rollback]);
+  dockerCli('rmi '.escapeshellarg($rollback));
+  $steps[] = 'rollback: old version is running again';
+  $fail('UPDATE_ROLLED_BACK', "New version of {$u['name']} failed ($reason) – rolled back to the old version", ['logs' => $logs, 'rolled_back' => true]);
+}
+
+#################################################################
 # MCP server (appctl mcp): JSON-RPC 2.0 over stdin/stdout
 #################################################################
 
@@ -1507,6 +1835,9 @@ with the same result as the Unraid WebUI. Rules:
   CA or when the user asks. Their template is bare: ready=true does not mean configured. Ask the user
   for ports, paths and variables (you may propose them from the image's documentation) and add them.
 - An empty value falls back to the field's default; use remove instead.
+- update: check=true is read-only. A real update (dry_run=false) recreates the container – show the
+  plan first and wait for "yes". When you run inside the container you update, use detach=true and
+  notify=true: you will be stopped during the update and cannot report the result yourself.
 - Every result is the same JSON as `appctl <command> --json`: check ok, data, error.code, warnings.
 Full reference: https://github.com/tommibembel/appctl-for-unraid/blob/main/docs/USAGE.md
 TXT;
@@ -1569,6 +1900,18 @@ function mcpTools(): array {
                            ['template_only' => $bool('Only rewrite the template, leave the container untouched.'),
                             'dry_run' => $bool('true (default): preview only. false: really apply.')], ['container']),
      'annotations' => $rw],
+    ['name' => 'update', 'title' => 'Update containers',
+     'description' => 'Image updates like "apply update" on the Docker page. check=true lists which containers have a newer image (optionally only the given container) and changes nothing. With container and dry_run=true (default) shows the plan. dry_run=false pulls the new image, recreates the container, waits until it is healthy and otherwise rolls back to the old image (error UPDATE_ROLLED_BACK) – only after the user explicitly confirmed. detach=true runs it in the background on the server and returns at once (needed when the caller runs inside the container being updated); the result is written to log_file and, with notify=true, sent as Unraid notification.',
+     'inputSchema' => $obj(['container' => $str('Name of the container (required unless check=true).'),
+                            'check' => $bool('true: only report available updates.'),
+                            'backup' => $str('Absolute host directory to back up (tar.gz next to it) while the container is stopped, e.g. its appdata.'),
+                            'wait' => ['type' => 'integer', 'minimum' => 10, 'description' => 'Seconds the new version may take to become healthy (default 120).'],
+                            'detach' => $bool('Run in the background on the server (only with dry_run=false).'),
+                            'notify' => $bool('Send the result as Unraid notification.'),
+                            'keep_old' => $bool('Keep the old image after a successful update.'),
+                            'force' => $bool('Update even if the image is reported as up to date.'),
+                            'dry_run' => $bool('true (default): show the plan only. false: really update.')]),
+     'annotations' => $rw],
     ['name' => 'update_feed', 'title' => 'Update CA feed',
      'description' => 'Download/refresh the CA app feed (done automatically when missing). App IDs change afterwards.',
      'inputSchema' => $obj([]), 'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]],
@@ -1615,6 +1958,19 @@ function mcpToOptions(string $tool, array $a): array {
       return $o;
     case 'update_feed': case 'version':
       return $o;
+    case 'update':
+      $o['check'] = $bool('check', false);
+      $ct = $string('container');
+      if (!$o['check'] && ($ct === null || $ct === '')) throw new AppctlError('USAGE', 'container is required (or check=true)', EXIT_USAGE);
+      $o['args'] = $ct !== null && $ct !== '' ? [$ct] : [];
+      $o['backup'] = $string('backup');
+      if (isset($a['wait'])) $o['wait'] = (string)(int)$a['wait'];
+      $o['detach'] = $bool('detach', false);
+      $o['notify'] = $bool('notify', false);
+      $o['keepOld'] = $bool('keep_old', false);
+      $o['force'] = $bool('force', false);
+      if (!$o['check']) { $dry = $bool('dry_run', true); $o['dry'] = $dry; $o['yes'] = !$dry; }
+      return normalizeOptions($o);
   }
   // options / install / edit
   $app = $string('app'); $ct = $string('container');
@@ -1811,6 +2167,19 @@ function printHuman(string $cmd, array $d): void {
       if ($d['dry_run']) echo "\n--- XML ---\n{$d['xml']}\n--- COMMAND ---\n{$d['command']}\n";
       if (!$d['dry_run']) echo "\n".implode("\n", $d['steps'])."\n";
       break;
+    case 'update':
+      if (isset($d['containers'])) {
+        foreach ($d['containers'] as $c) {
+          printf("%-28s %-50s %s%s\n", $c['name'], $c['image'], $c['update_available'] === null ? 'unknown' : ($c['update_available'] ? 'UPDATE AVAILABLE' : 'up to date'),
+            $c['running'] ? '' : '  (stopped)');
+        }
+        echo count($d['updates']).' update(s) available'.($d['updates'] ? ': '.implode(', ', $d['updates']) : '')."\n";
+        break;
+      }
+      echo $d['dry_run'] ? "DRY RUN – nothing was changed.\n\n" : (!empty($d['detached']) ? "Scheduled.\n\n" : ($d['updated'] ? "Updated.\n\n" : "Nothing done.\n\n"));
+      echo "{$d['name']}  ({$d['repository']})\n";
+      foreach ($d['plan'] ?? $d['steps'] ?? [] as $x) echo "  - $x\n";
+      break;
     case 'update-feed':
       echo "CA app feed updated ({$d['updated']})\n";
       break;
@@ -1831,6 +2200,7 @@ function runCommand(string $cmd, array $o): array {
     case 'options': return cmdOptions($o);
     case 'install': return cmdInstall($o);
     case 'edit':    return cmdEdit($o);
+    case 'update':  return cmdUpdate($o);
     case 'update-feed': checkEnvironment(); return updateFeed();
     case 'version': return ['appctl' => APPCTL_VERSION, 'unraid' => unraidVersion(), 'community_applications' => caVersion()];
   }
@@ -1870,6 +2240,8 @@ function main(array $argv): int {
     foreach ($err['conflicts'] ?? [] as $c) if (is_array($c)) fwrite(STDERR, "  port {$c['protocol']}/{$c['port']} ({$c['field']} -> container {$c['target']}): used by {$c['used_by']}\n");
     foreach ($err['missing'] ?? [] as $m) fwrite(STDERR, "  missing: {$m['name']} ({$m['type']} {$m['target']})\n");
     foreach ($err['available'] ?? [] as $n) fwrite(STDERR, "  available: $n\n");
+    foreach ($err['steps'] ?? [] as $x) if (is_string($x)) fwrite(STDERR, "  step: $x\n");
+    if (!empty($err['logs'])) fwrite(STDERR, "  last log lines of the new version:\n".preg_replace('/^/m', '    ', $err['logs'])."\n");
     foreach ($APPCTL_WARNINGS as $w) fwrite(STDERR, "warning: $w\n");
   }
   return $exit;
