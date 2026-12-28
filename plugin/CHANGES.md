@@ -1,4 +1,4 @@
-###UNRELEASED
+###2026.12.28
 - New command `update`: apply image updates like *apply update* on the Docker page, with a way back – the new image is pulled first, the old image is kept until the recreated container is healthy (Docker health check, otherwise 15 s without restart) and restored automatically if it is not (`UPDATE_ROLLED_BACK`); `--backup` archives a directory, e.g. the appdata folder while the container is stopped; `--notify` sends the result as Unraid notification; `--detach` runs the update via `at` for callers that are stopped by it (an agent updating its own container); `update --check` lists available updates (the Docker page's update check); also as MCP tool `update`
 
 ###2026.12.08
